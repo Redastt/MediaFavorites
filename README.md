@@ -1,8 +1,8 @@
 # MediaFavorites
 
-A BetterDiscord plugin (v1.5.0) by **redast**
+A BetterDiscord plugin (v1.5.7) by **redast**
 
-Removes Discord's GIF favorites limit, automatically saves favorited media to disk, and adds a tabbed favorites panel with search, sorting, context menu and a full backup & restore system.
+Syncs Discord's GIF favorites into an unlimited tabbed favorites panel, automatically saves favorited media to disk, and adds a one-click star button on chat media that favorites GIFs in **both** the plugin and Discord itself.
 
 ## Installation
 
@@ -14,13 +14,15 @@ Removes Discord's GIF favorites limit, automatically saves favorited media to di
 
 ## Features
 
-- **Unlimited GIF favorites**: Discord's GIF favorites limit is removed and your native Discord GIF favorites are synced automatically.
-- **Automatic saving**: Favorited GIFs, videos, images and sounds are saved under `Documents\Favorites` (`Gifs`, `Videos`, `Images`, `Sounds`, `Other`). A configurable size limit protects against huge auto-saves.
-- **Tabbed favorites panel**: GIFs / Videos / Images / Sounds / Other tabs, search, 7 sort modes (newest, oldest, name A-Z/Z-A, largest, smallest, by type).
-- **Composer star button**: Opens the favorites popup from the chat input. Click a card to send it to chat (it is sent as a reply when you are replying to a message); right-click for the context menu (send, copy link, copy file name, rename, download/re-download, open file, show in folder, remove).
-- **GIFs sent as real GIFs**: Favorite GIFs are sent the same way Discord's own GIF picker sends them (provider page URL), instead of a bare `.mp4` link; Hover over video previews to play them inline.
-- **Backup & restore**: Settings -> *Backup & Restore* exports all settings and the complete favorites list (custom names, order, tabs; media files excluded) to a single JSON file: `Documents\Favorites\MediaFavorites-Backup.json`. The backup is refreshed automatically (debounced) on every change. If the plugin or its config is deleted, the next startup restores the favorites automatically: files already on disk are reused, missing ones are downloaded again. Backups can also be restored from the favorites folder or from any `.json` file.
-- **Account-safe sync**: Switching Discord accounts does not corrupt the favorites library; native GIF sync is locked to the account that owns the synced favorites and keeps ordering based on Discord's own favorite order.
+- **Unlimited favorites panel**: Discord's native GIF favorites are synced into the plugin library (the library has no count limit; Discord's own size limit for native favorites is left untouched so adding/removing native favorites stays reliable).
+- **Two-way GIF favoriting**: inside chat messages Discord's own GIF favorite button is hidden and replaced by our star. Hovering media reveals the star; clicking it favorites the GIF in **both** the plugin library and Discord's own GIF favorites (favoriting also stores media dimensions). Clicking again removes it from both.
+- **Hover-only star**: the star appears only when the cursor is over (or near) the media - including after scrolling, where a lightweight hover watchdog keeps it reliable. Reliable on GIF embeds, videos (including `<source>` based ones), images and attachments.
+- **Chat-only by default**: settings toggle **Favorite button outside chat**. Off: the star only appears on media inside chat messages. On: it also appears on profiles, banners, game icons and other non-chat media.
+- **Automatic saving**: favorited GIFs, videos, images and sounds are saved under `Documents\Favorites` (`Gifs`, `Videos`, `Images`, `Sounds`, `Other`); configurable size limit.
+- **Tabbed panel**: GIFs / Videos / Images / Sounds / Other tabs, search, 7 sort modes (newest, oldest, name A-Z/Z-A, largest, smallest, by type), context menu (send to chat, copy link, copy file name, rename, download/re-download, open file, show in folder, remove).
+- **Sending**: click a card to send it to chat (sent as a reply when you are replying to a message). GIFs are sent the same way Discord's own GIF picker sends them (provider page URL), never as a bare `.mp4` link.
+- **Backup & restore**: *Backup & Restore* in settings exports all settings and the complete favorites list (custom names, order, tabs; media files excluded) to a single JSON: `Documents\Favorites\MediaFavorites-Backup.json`. The backup is refreshed automatically. If the plugin or its config is deleted, the next startup restores the favorites automatically: files already on disk are reused, missing ones are downloaded again. Backups can also be restored from the favorites folder or from any `.json` file.
+- **Account-safe sync**: switching Discord accounts does not corrupt the favorites library; native GIF sync is locked to the account that owns the synced favorites and ordering follows Discord's own favorite order.
 
 ## Data locations
 
