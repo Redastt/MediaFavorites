@@ -1,8 +1,8 @@
 ﻿/**
  * @name MediaFavorites
  * @author redast
- * @description Removes the GIF favorites limit, automatically saves favorited GIFs and other media to disk, and adds a tabbed media favorites panel inside Discord.
- * @version 1.5.0
+ * @description Automatically saves favorited GIFs and other media to disk, syncs Discord GIF favorites into an unlimited tabbed favorites panel (with the star button also adding to Discord's own GIF favorites), and includes backup & restore.
+ * @version 1.5.7
  */
 
 const { React, ReactDOM, Webpack, UI, ContextMenu, Net } = BdApi;
@@ -55,7 +55,7 @@ class MediaFavorites {
     this.meta = meta ?? { name: PLUGIN_ID };
     this.api = new BdApi(PLUGIN_ID);
     this.logger = this.api.Logger;
-    this.settings = { favoritesRoot: "", autoDownload: true, autoDownloadFiles: false, sortBy: "newest", maxAutoSizeMB: 10, autoBackup: true };
+    this.settings = { favoritesRoot: "", autoDownload: true, autoDownloadFiles: false, sortBy: "newest", maxAutoSizeMB: 10, autoBackup: true, starOutsideChat: false };
     this.library = { version: 1, items: {} };
     this.listeners = new Set();
     this.downloadQueue = [];
@@ -68,9 +68,15 @@ class MediaFavorites {
     this.syncTimer = null;
     this.scanTimer = null;
     this.maintenanceTimer = null;
+    this.hoverWatchTimer = null;
     this.observer = null;
     this.starClickHandler = null;
     this.starContextHandler = null;
+    this.pointerHandler = null;
+    this.pointerOutHandler = null;
+    this._pointer = null;
+    this._hoverAssistTimer = null;
+    this._hoverAssistMarked = false;
     this.dispatchHandler = null;
     this.dispatcher = null;
     this.modalEl = null;
@@ -87,6 +93,8 @@ class MediaFavorites {
     this.shell = null;
     this._shellResolved = false;
     this._moduleCache = {};
+    this._probeSeen = new Set();
+    this._nativeVerifyDelayMs = 1500;
     this.backupTimer = null;
     this.backupDelayMs = 8000;
     this.lastBackupAt = 0;
@@ -806,6 +814,9 @@ class MediaFavorites {
   updateSettings(patch) {
     this.settings = { ...this.settings, ...patch };
     this.saveSettings();
+    if (patch && "starOutsideChat" in patch) {
+      try { this.scheduleScan(); } catch { }
+    }
     this.notify();
   }
 
@@ -1003,26 +1014,16 @@ class MediaFavorites {
   }
 
   patchGifFavoriteLimit() {
-    const proto = this.getProtoModule()?.uz;
-    if (!proto || typeof proto.toBinary !== "function") {
-      this.logger.warn("GIF favorites proto was not found, limit patch skipped.");
-      return false;
-    }
+    // Current Discord limits GIF favorites only by serialized proto size (762880 bytes, i.e. thousands
+    // of favorites). Patching the proto codec's toBinary broke Discord's own updateAsync clone round-trip
+    // (fromBinary(toBinary(proto))): once the favorites payload grew past 1 KB, adding/removing native GIF
+    // favorites silently failed. Leave the codec untouched; our own library is unlimited anyway.
     try {
-      this._origToBinaryOwn = Object.prototype.hasOwnProperty.call(proto, "toBinary");
-      this._origToBinary = proto.toBinary;
-      const original = this._origToBinary.bind(proto);
-      proto.toBinary = (message, options) => {
-        const output = original(message, options);
-        if (output && output.length > 1024) return typeof output.subarray === "function" ? output.subarray(0, 1) : output.slice(0, 1);
-        return output;
-      };
-      this._protoPatched = true;
-      return true;
-    } catch (error) {
-      this.logger.error("patchGifFavoriteLimit", error);
-      return false;
-    }
+      const proto = this.getProtoModule()?.uz;
+      this.logger.info(`GIF favorites codec left untouched (native size limit stays; codec ${proto ? "found" : "missing"})`);
+    } catch { }
+    this._protoPatched = false;
+    return false;
   }
 
   unpatchGifFavoriteLimit() {
@@ -1180,6 +1181,45 @@ class MediaFavorites {
     }
     if (added || removed || changedAny) this.notify();
     if (added || removed) this.refreshStars();
+  }
+
+  addDiscordGifFavorite(item) {
+    if (!item || item.kind !== "gif") return false;
+    try {
+      const actions = this.getGifActions();
+      if (!actions || typeof actions.wg !== "function") return false;
+      const pageUrl = item.pageUrl || item.url;
+      if (!pageUrl) return false;
+      let key = pageUrl;
+      try { if (actions.xo) key = actions.xo(pageUrl); } catch { }
+      const gif = {
+        url: pageUrl,
+        src: item.url,
+        id: key,
+        width: Number(item.width) || undefined,
+        height: Number(item.height) || undefined
+      };
+      actions.wg(gif);
+      item.discordFavorite = true;
+      item.nativeKey = key;
+      try { this.saveLibrary(); } catch { }
+      this.logger.info(`added to Discord GIF favorites: ${String(pageUrl).slice(0, 80)}`);
+      try {
+        setTimeout(() => {
+          try {
+            const native = this.getNativeGifFavorites();
+            if (!Array.isArray(native)) return;
+            const wantUrl = MediaFavorites.idForUrl(MediaFavorites.normalizeUrl(item.url));
+            const present = native.some((entry) => entry && entry.src && MediaFavorites.idForUrl(MediaFavorites.normalizeUrl(entry.src)) === wantUrl);
+            if (!present) this.logger.warn(`native GIF favorite add did not appear in Discord store: ${String(item.url).slice(0, 90)}`);
+          } catch { }
+        }, Math.max(10, Number(this._nativeVerifyDelayMs) || 1500));
+      } catch { }
+      return true;
+    } catch (error) {
+      this.logger.warn("addDiscordGifFavorite", error);
+      return false;
+    }
   }
 
   removeDiscordGifFavorite(item) {
@@ -1748,8 +1788,18 @@ class MediaFavorites {
         this.removeFavorite(id);
         UI.showToast("Removed from favorites", { type: "info" });
       } else {
-        const added = this.addFavorite({ url, name: button.dataset.mfName || undefined, kind: button.dataset.mfKind || undefined, source: "chat" });
-        if (added) UI.showToast("Added to favorites", { type: "success" });
+        const added = this.addFavorite({
+          url,
+          name: button.dataset.mfName || undefined,
+          kind: button.dataset.mfKind || undefined,
+          width: Number(button.dataset.mfW) || undefined,
+          height: Number(button.dataset.mfH) || undefined,
+          source: "chat"
+        });
+        if (added) {
+          if (added.kind === "gif") this.addDiscordGifFavorite(added);
+          UI.showToast("Added to favorites", { type: "success" });
+        }
       }
       this.refreshStars();
     };
@@ -1765,14 +1815,35 @@ class MediaFavorites {
     };
     document.addEventListener("click", this.starClickHandler, true);
     document.addEventListener("contextmenu", this.starContextHandler, true);
+    this.pointerHandler = (event) => {
+      this._pointer = { x: event.clientX, y: event.clientY };
+      if (this._hoverAssistMarked) this.clearHoverAssist();
+    };
+    this.pointerOutHandler = (event) => {
+      if (event && event.relatedTarget) return;
+      this._pointer = null;
+      this.clearHoverAssist();
+    };
+    document.addEventListener("mousemove", this.pointerHandler, true);
+    document.addEventListener("mouseout", this.pointerOutHandler, true);
   }
 
   teardownStars() {
     if (typeof document === "undefined") return;
     if (this.starClickHandler) document.removeEventListener("click", this.starClickHandler, true);
     if (this.starContextHandler) document.removeEventListener("contextmenu", this.starContextHandler, true);
+    if (this.pointerHandler) document.removeEventListener("mousemove", this.pointerHandler, true);
+    if (this.pointerOutHandler) document.removeEventListener("mouseout", this.pointerOutHandler, true);
     this.starClickHandler = null;
     this.starContextHandler = null;
+    this.pointerHandler = null;
+    this.pointerOutHandler = null;
+    if (this._hoverAssistTimer) {
+      try { clearTimeout(this._hoverAssistTimer); } catch { }
+      this._hoverAssistTimer = null;
+    }
+    this._hoverAssistMarked = false;
+    this._pointer = null;
     document.querySelectorAll(".mf-star").forEach((node) => node.remove());
     document.querySelectorAll(".mf-host").forEach((node) => node.classList.remove("mf-host"));
     document.querySelectorAll(".mf-composer-wrap").forEach((node) => node.remove());
@@ -1816,12 +1887,21 @@ class MediaFavorites {
 
   startObserver() {
     this.observer = new MutationObserver(() => this.scheduleScan());
-    this.observer.observe(document.body, { childList: true, subtree: true });
-    this.viewportHandler = () => this.scheduleScan();
+    this.observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "href", "srcset"] });
+    this.viewportHandler = () => {
+      this.scheduleScan();
+      this.scheduleHoverAssist();
+    };
     window.addEventListener("resize", this.viewportHandler);
     window.addEventListener("scroll", this.viewportHandler, true);
     this.scheduleScan();
     this.maintenanceTimer = setInterval(() => this.scheduleScan(), 15000);
+    // Lightweight hover watchdog: keeps the star visible under a stationary cursor
+    // even when Chromium does not refresh :hover (scrolls, late DOM updates, virtualization).
+    if (this.hoverWatchTimer) clearInterval(this.hoverWatchTimer);
+    this.hoverWatchTimer = setInterval(() => {
+      try { this.applyHoverAssist(); } catch (error) { this.logger.debug("hover watchdog", error); }
+    }, 600);
   }
 
   stopObserver() {
@@ -1836,6 +1916,8 @@ class MediaFavorites {
     }
     if (this.maintenanceTimer) clearInterval(this.maintenanceTimer);
     this.maintenanceTimer = null;
+    if (this.hoverWatchTimer) clearInterval(this.hoverWatchTimer);
+    this.hoverWatchTimer = null;
   }
 
 
@@ -1844,7 +1926,7 @@ class MediaFavorites {
     let found = 0;
     let added = 0;
     try {
-      const nodes = document.querySelectorAll('img[src], video[src], video source[src], audio[src], audio source[src], a[href]');
+      const nodes = document.querySelectorAll('img[src], img[srcset], video[src], video source[src], audio[src], audio source[src], a[href]');
       for (const node of nodes) {
         try {
           const result = this.processCandidate(node);
@@ -1853,6 +1935,20 @@ class MediaFavorites {
         } catch (error) { }
       }
     } catch (error) { this.logger.debug("scanMedia", error); }
+    if (!this.settings.starOutsideChat) {
+      try {
+        document.querySelectorAll(".mf-star").forEach((button) => {
+          const host = button.parentElement;
+          if (host && !this.isInChat(host)) button.remove();
+        });
+      } catch (error) { this.logger.debug("prune stars", error); }
+    }
+    try {
+      document.querySelectorAll(".mf-star").forEach((star) => {
+        const host = star.parentElement;
+        if (host && !host.classList.contains("mf-host")) host.classList.add("mf-host");
+      });
+    } catch (error) { this.logger.debug("repair stars", error); }
     this._scanCount = (this._scanCount || 0) + 1;
     this._scanFound = found;
     this._scanAdded = (this._scanAdded || 0) + added;
@@ -1864,6 +1960,7 @@ class MediaFavorites {
     try { this.ensureComposerButton(); } catch (error) { this.logger.debug("ensureComposerButton", error); }
     try { this.updateComposerButtonState(); } catch (error) { this.logger.debug("updateComposerButtonState", error); }
     try { if (this.floatEl && this.floatEl.isConnected) this.positionFloatingHost(); } catch (error) { this.logger.debug("positionFloatingHost", error); }
+    try { this.scheduleHoverAssist(); } catch (error) { this.logger.debug("scheduleHoverAssist", error); }
   }
 
   processCandidate(element) {
@@ -1873,30 +1970,184 @@ class MediaFavorites {
     const isAnchor = tag === "A";
     const isAttachment = MediaFavorites.isAttachmentMediaUrl(rawUrl);
     const isGeneric = !isAnchor && !isAttachment && MediaFavorites.isGenericMediaUrl(rawUrl);
-    if (!isAttachment && !isGeneric) return null;
+    if (!isAttachment && !isGeneric) {
+      if (/tenor|klipy|giphy|imgur|gif|mp4|webm|media|attachment|embed/i.test(String(rawUrl))) {
+        this.probe("url-not-media", element, `url=${String(rawUrl).slice(0, 110)}; chain=${this.describeChain(element, 4)}`);
+      }
+      return null;
+    }
     if (element.closest(".mf-picker-host, .mf-panel, .mf-modal, .mf-backdrop")) return null;
     const url = MediaFavorites.normalizeUrl(rawUrl);
     if (!url) return null;
     let host = element.closest('[class*="imageWrapper_"], [class*="videoWrapper_"], [class*="mosaicItem"], [class*="clickableWrapper_"], [class*="visualMediaItem"], [class*="fileWrapper_"], [class*="attachment_"]');
     if (!host) host = element.parentElement;
-    if (!host || host === document.body) return null;
-    const nativeScope = host.closest('[class*="mosaicItem"], [class*="embedWrapper"], [class*="attachment_"]') || host;
-    if (nativeScope.querySelector('[class*="gifFavoriteButton_"]')) return null;
+    // Never mount the star inside a replaced element (video/img/picture/source/anchor): it would not render there.
+    for (let guard = 0; host && guard < 5 && ["IMG", "VIDEO", "SOURCE", "AUDIO", "PICTURE", "A", "CANVAS"].includes(host.tagName); guard++) {
+      host = host.parentElement;
+    }
+    // Prefer the outer media wrapper over Discord's inner click-through overlay.
+    for (let guard = 0; host && guard < 3; guard++) {
+      const hostCls = typeof host.className === "string" ? host.className : "";
+      if (/clickableWrapper_/.test(hostCls) && host.parentElement) { host = host.parentElement; continue; }
+      break;
+    }
+    if (!host || host === document.body) {
+      this.probe("no-host", element, `url=${String(rawUrl).slice(0, 110)}; chain=${this.describeChain(element, 5)}`);
+      return null;
+    }
+    if (!this.settings.starOutsideChat && !this.isInChat(host)) {
+      const chain = this.describeChain(host, 6);
+      if (/message|chat|embed|gif/i.test(chain)) this.probe("outside-chat", host, `url=${String(rawUrl).slice(0, 100)}; chain=${chain}`);
+      return null;
+    }
+    const width = Number(element.videoWidth || element.naturalWidth) || 0;
+    const height = Number(element.videoHeight || element.naturalHeight) || 0;
     const existing = Array.from(host.children).find((child) => child.classList?.contains("mf-star"));
     if (existing) {
+      if (!host.classList.contains("mf-host")) host.classList.add("mf-host");
       if (existing.dataset.mfUrl !== url) {
         existing.dataset.mfUrl = url;
         existing.dataset.mfName = MediaFavorites.nameFromUrl(url, "");
         existing.dataset.mfKind = MediaFavorites.classifyKind(url);
         this.refreshStarState(existing);
       }
+      if (width && existing.dataset.mfW !== String(width)) {
+        existing.dataset.mfW = String(width);
+        existing.dataset.mfH = String(height || 0);
+      }
       return "existing";
     }
     host.classList.add("mf-host");
     const button = this.createStarButton(url, MediaFavorites.nameFromUrl(url, ""), MediaFavorites.classifyKind(url));
+    if (width) button.dataset.mfW = String(width);
+    if (height) button.dataset.mfH = String(height);
     this.refreshStarState(button);
     host.appendChild(button);
+    let hostName = "";
+    try { hostName = new URL(url).hostname; } catch { }
+    this.probe("inject", host, `url=${url.slice(0, 100)}; chain=${this.describeChain(host, 4)}`, hostName);
     return "added";
+  }
+
+  describeChain(node, depth = 5) {
+    const parts = [];
+    try {
+      let cur = node;
+      for (let i = 0; cur && i < depth; i++, cur = cur.parentElement) {
+        const cls = typeof cur.className === "string" && cur.className.trim() ? "." + cur.className.trim().split(/\s+/).slice(0, 2).join(".") : "";
+        const id = cur.id ? "#" + String(cur.id).slice(0, 30) : "";
+        parts.push(`${cur.tagName || "?"}${id}${cls}`);
+      }
+    } catch { }
+    return parts.join(" < ");
+  }
+
+  probe(reason, element, extra = "", sigExtra = "") {
+    try {
+      if (!this._probeSeen) this._probeSeen = new Set();
+      const tag = element && element.tagName ? element.tagName : "?";
+      const cls = element && typeof element.className === "string" ? element.className.split(/\s+/)[0] || "" : "";
+      const sig = `${reason}|${tag}|${cls}|${sigExtra || ""}`;
+      if (this._probeSeen.has(sig) || this._probeSeen.size >= 120) return;
+      this._probeSeen.add(sig);
+      this.logger.info(`probe ${reason} | tag=${tag} cls=${cls} | ${extra}`);
+    } catch { }
+  }
+
+  isInChat(node) {
+    try {
+      if (!node || typeof node.closest !== "function") return false;
+      if (node.closest('[data-list-id="chat-messages"]')) return true;
+      if (node.closest('li[id^="chat-messages-"]')) return true;
+      if (node.closest('[id^="chat-messages-"]')) return true;
+      if (node.closest('[class*="messageListItem"]')) return true;
+      return false;
+    } catch { return false; }
+  }
+
+  scheduleHoverAssist() {
+    if (this._hoverAssistTimer) return;
+    this._hoverAssistTimer = setTimeout(() => {
+      this._hoverAssistTimer = null;
+      this.applyHoverAssist();
+    }, 80);
+  }
+
+  clearHoverAssist() {
+    this._hoverAssistMarked = false;
+    try {
+      document.querySelectorAll(".mf-star.mf-hover").forEach((button) => button.classList.remove("mf-hover"));
+    } catch { }
+  }
+
+  findStarForNode(node) {
+    try {
+      let cur = node;
+      for (let depth = 0; cur && depth < 14; depth++, cur = cur.parentElement || null) {
+        const children = cur.children;
+        if (children) {
+          const list = Array.from(children);
+          const star = list.find((child) => child.classList?.contains("mf-star"));
+          if (star) return star;
+          const hostSibling = list.find((child) => child.classList?.contains("mf-host"));
+          if (hostSibling) {
+            const siblingStar = Array.from(hostSibling.children || []).find((child) => child.classList?.contains("mf-star"));
+            if (siblingStar) return siblingStar;
+          }
+        }
+      }
+      if (node && typeof node.querySelector === "function") {
+        const deep = node.querySelector(".mf-star");
+        if (deep) return deep;
+      }
+    } catch { }
+    return null;
+  }
+
+  findMediaNear(node) {
+    try {
+      const mediaTags = ["IMG", "VIDEO", "SOURCE", "AUDIO"];
+      if (node && mediaTags.includes(node.tagName)) return node;
+      let cur = node;
+      for (let depth = 0; cur && depth < 3; depth++, cur = cur.parentElement || null) {
+        if (typeof cur.querySelector === "function") {
+          const found = cur.querySelector("video[src], video source[src], audio[src], audio source[src], img[src], img[srcset]");
+          if (found) return found;
+        }
+      }
+    } catch { }
+    return null;
+  }
+
+  applyHoverAssist() {
+    if (typeof document === "undefined" || typeof document.elementFromPoint !== "function") return;
+    const pointer = this._pointer;
+    if (!pointer) return;
+    try {
+      const under = document.elementFromPoint(pointer.x, pointer.y);
+      let target = this.findStarForNode(under);
+      if (!target && under && (under.tagName === "VIDEO" || under.tagName === "IMG" || /image|video|gif|embed|media|overlay|wrapper|content|mosaic|attachment|click|placeholder/i.test(typeof under.className === "string" ? under.className : ""))) {
+        const candidate = this.findMediaNear(under);
+        if (candidate) {
+          let added = null;
+          try { added = this.processCandidate(candidate); } catch { }
+          if (added === "added") {
+            let hostName = "";
+            try { hostName = new URL(candidate.currentSrc || candidate.getAttribute?.("src") || "").hostname; } catch { }
+            this.probe("assist-inject", candidate, `chain=${this.describeChain(candidate, 4)}`, hostName);
+          }
+          target = this.findStarForNode(under);
+        }
+        if (!target) this.probe("assist-no-star", under, `chain=${this.describeChain(under, 5)}`);
+      }
+      document.querySelectorAll(".mf-star.mf-hover").forEach((button) => { if (button !== target) button.classList.remove("mf-hover"); });
+      if (target) {
+        if (!target.classList.contains("mf-hover")) target.classList.add("mf-hover");
+        this._hoverAssistMarked = true;
+        const host = target.parentElement;
+        if (host && !host.classList.contains("mf-host")) host.classList.add("mf-host");
+      }
+    } catch (error) { this.logger.debug("applyHoverAssist", error); }
   }
 
   findTabStrip(scope) {
@@ -2302,7 +2553,7 @@ class MediaFavorites {
         this.refreshAllAttachmentUrls().catch((error) => this.logger.warn("refreshAllAttachmentUrls", error));
       } catch (error) { this.logger.error("initial sync", error); }
     }, 1500);
-    this.logger.info("Started");
+    this.logger.info(`Started v${(this.meta && this.meta.version) || "?"} (starOutsideChat=${!!this.settings.starOutsideChat})`);
   }
 
   stop() {
@@ -2343,6 +2594,9 @@ class MediaFavorites {
 const MF_CSS = `
 .mf-host { position: relative !important; }
 
+/* Discord's own GIF favorite button is replaced by our star button inside chat messages. */
+[data-list-id="chat-messages"] [class*="gifFavoriteButton_"] { display: none !important; }
+
 .mf-star {
   position: absolute;
   top: 6px;
@@ -2359,8 +2613,18 @@ const MF_CSS = `
   background: rgba(0, 0, 0, 0.55);
   color: #ffffff;
   cursor: pointer;
-  opacity: 0.9;
+  opacity: 0;
+  pointer-events: none;
   transition: opacity 0.15s ease, background 0.15s ease, transform 0.15s ease, color 0.15s ease;
+}
+
+.mf-host:hover > .mf-star,
+.mf-host:focus-within > .mf-star,
+.mf-star:focus-visible,
+.mf-star.mf-hover,
+.mf-star.mf-menu-open {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .mf-star:hover {
@@ -3238,6 +3502,12 @@ function SettingsSection({ plugin }) {
       note: "Keeps a full backup file (settings + favorites list, no media files) inside the favorites folder.",
       checked: plugin.settings.autoBackup !== false,
       onChange: (value) => plugin.updateSettings({ autoBackup: value })
+    }),
+    h(Toggle, {
+      label: "Favorite button outside chat",
+      note: "Off: the star only appears on media inside chat messages. On: also on profiles, banners, game icons and other non-chat media.",
+      checked: !!plugin.settings.starOutsideChat,
+      onChange: (value) => plugin.updateSettings({ starOutsideChat: value })
     }),
     h("div", { className: "mf-field" },
       h("label", { className: "mf-field-label" }, `Auto-save size limit: ${Number(plugin.settings.maxAutoSizeMB) > 0 ? `${Number(plugin.settings.maxAutoSizeMB)} MB` : "no limit"}`),
