@@ -1,0 +1,45 @@
+name: update-plugin
+
+on:
+  push:
+    paths:
+      - '.github/workflows/update-plugin.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download and verify plugin
+        run: |
+          set -euo pipefail
+          gz=/tmp/plugin.js.gz
+          rm -f "$gz"
+          for url in \
+            "https://litter.catbox.moe/cq1tsu.gz" \
+            "https://tmpfiles.org/dl/wsAekhH5rvfA/mf.gz"; do
+            echo "trying $url"
+            if curl -fsSL --retry 2 --max-time 90 -o "$gz" "$url" && gzip -t "$gz" 2>/dev/null; then
+              echo "downloaded from $url"
+              break
+            fi
+          done
+          test -s "$gz"
+          gunzip -c "$gz" > MediaFavorites.plugin.js
+          echo "8135272fe850a8014c15caad48da7c9d46f404d42190e4bd92d3ef0bb023bd66  MediaFavorites.plugin.js" | sha256sum -c -
+          ls -l MediaFavorites.plugin.js
+
+      - name: Commit plugin
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rm -f .github/workflows/update-plugin.yml
+          git add -A
+          git diff --cached --quiet && exit 0
+          git commit -m "Update MediaFavorites.plugin.js to v1.5.7 [assembled]"
+          git push
